@@ -79,7 +79,12 @@ Future<void> _prepare(
 
   // Hand the restored session to the stream resolver too: age-restricted /
   // login-required tracks need an authenticated `Cookie`, not just the API.
-  handler.setCookies(session.cookies);
+  handler.setSession(
+    cookies: session.cookies,
+    visitorData: session.visitorData,
+    brandAccountId: session.brandAccountId,
+    authUser: session.authUser,
+  );
 
   // Síncrono: cookies, conta de marca, idioma e região já ficam no cliente
   // antes de qualquer requisição do feed.
@@ -109,7 +114,13 @@ Future<void> _initializeBackground(
   }
 
   try {
-    await initAudioService(cookies: session.cookies, handler: handler);
+    await initAudioService(
+      cookies: session.cookies,
+      visitorData: session.visitorData,
+      brandAccountId: session.brandAccountId,
+      authUser: session.authUser,
+      handler: handler,
+    );
   } catch (error) {
     debugPrint('Falha ao iniciar o serviço de áudio: $error');
     await handler.initialize();

@@ -133,9 +133,15 @@ class _LoginPageState extends State<LoginPage> {
       authUser: api.authUser,
     );
     // Let the stream resolver use the signed-in session too (age-restricted
-    // tracks need it), not just the API client.
+    // tracks need it), not just the API client: cookies + visitorData +
+    // brand account + multi-login index.
     if (mounted) {
-      context.read<PlayerController>().handler.setCookies(header);
+      context.read<PlayerController>().handler.setSession(
+            cookies: header,
+            visitorData: visitor,
+            brandAccountId: api.brandAccountId,
+            authUser: api.authUser,
+          );
     }
     if (!mounted) return;
     if (account == null) {
@@ -292,7 +298,7 @@ class _LoginPageState extends State<LoginPage> {
     final session = context.read<SessionStore>();
     api.updateSession(cookies: '');
     await session.clear();
-    if (mounted) context.read<PlayerController>().handler.setCookies(null);
+    if (mounted) context.read<PlayerController>().handler.setSession();
     if (!mounted) return;
     Navigator.of(context).pop();
   }

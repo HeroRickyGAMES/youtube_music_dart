@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 
+import 'package:crypto/crypto.dart' as crypto;
 import 'package:http/http.dart' as http;
 import 'package:youtube_explode_dart/youtube_explode_dart.dart' as yte;
 
@@ -44,6 +45,7 @@ class StreamResolver {
   static const _clientVersion = '1.02';
   static const _playerUrl =
       'https://www.youtube.com/youtubei/v1/player?prettyPrint=false';
+  static const _origin = 'https://www.youtube.com';
   static const _visitorUrl =
       'https://www.youtube.com/youtubei/v1/visitor_id?prettyPrint=false';
 
@@ -63,6 +65,15 @@ class StreamResolver {
   DateTime? _visitorExpiresAt;
   bool _closed = false;
 
+  /// Brand account (conta de marca) id (`DELEGATED_SESSION_ID`). Sent as
+  /// `X-Goog-PageId` and `onBehalfOfUser`, like the API client.
+  String? get brandAccountId => _brandAccountId;
+  String? _brandAccountId;
+
+  /// Google multi-login index (`X-Goog-AuthUser`) of the session.
+  int? get authUser => _authUser;
+  int? _authUser;
+
   /// Applies (or clears) the signed-in session cookies.
   ///
   /// Cached stream URLs are dropped: some are only issued to the account that
@@ -70,12 +81,54 @@ class StreamResolver {
   /// authenticated ones (and vice-versa).
   void setCookies(String? value) {
     final normalized = _normalizeCookies(value);
-    if (normalized == _cookies) return;
-    _cookies = normalized;
-    _cache.clear();
-    _visitorData = null;
-    _visitorExpiresAt = null;
+    if (normalized == null) {
+      // No session -> fully anonymous.
+      setSession();
+      return;
+    }
+    setSession(
+      cookies: normalized,
+      visitorData: _sessionVisitorData,
+      brandAccountId: _brandAccountId,
+      authUser: _authUser,
+    );
   }
+
+  /// Applies the full signed-in session for stream resolution: cookies, the
+  /// account's `visitorData`, brand account and multi-login index. When
+  /// [cookies] is non-null this is an authenticated session; pass `null`/`''`
+  /// to revert to anonymous. Cached stream URLs are dropped.
+  void setSession({
+    String? cookies,
+    String? visitorData,
+    String? brandAccountId,
+    int? authUser,
+    bool resetVisitor = true,
+  }) {
+    final normalized = _normalizeCookies(cookies);
+    final visitor = _normalizeCookies(visitorData);
+    if (normalized == _cookies &&
+        visitor == _sessionVisitorData &&
+        brandAccountId == _brandAccountId &&
+        authUser == _authUser &&
+        !resetVisitor) {
+      return;
+    }
+    _cookies = normalized;
+    _sessionVisitorData = visitor;
+    _brandAccountId = _normalizeCookies(brandAccountId);
+    _authUser = authUser;
+    _cache.clear();
+    if (resetVisitor) {
+      _visitorData = _sessionVisitorData;
+      _visitorExpiresAt = _sessionVisitorData == null
+          ? null
+          : DateTime.now().add(const Duration(minutes: 40));
+    }
+  }
+
+  /// `visitorData` captured with the session (used before fetching a fresh one).
+  String? _sessionVisitorData;
 
   static String? _normalizeCookies(String? value) {
     final trimmed = value?.trim();
@@ -171,6 +224,13 @@ class StreamResolver {
           'utcOffsetMinutes': 0,
           'visitorData': visitor,
         },
+        // Identify the logged-in account / brand channel, like the WEB_REMIX
+        // client does, so restricted tracks resolve for that account.
+        if (withCookies && _cookies != null)
+          'user': {
+            'lockedSafetyMode': false,
+            'onBehalfOfUser': ?_brandAccountId,
+          },
       },
       'videoId': videoId,
       'contentCheckOk': true,
@@ -183,12 +243,13 @@ class StreamResolver {
           headers: {
             'Content-Type': 'application/json',
             'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
-            'Origin': 'https://www.youtube.com',
+            'Origin': _origin,
             'User-Agent': _userAgent,
             'X-YouTube-Client-Name': '101',
             'X-YouTube-Client-Version': _clientVersion,
             'X-Goog-Visitor-Id': visitor,
             if (withCookies && _cookies != null) 'Cookie': _cookies!,
+            if (withCookies && _cookies != null) ..._authHeaders(),
           },
           body: jsonEncode(payload),
         )
@@ -344,11 +405,47 @@ class StreamResolver {
     return mimeType.split('/').last.split(';').first;
   }
 
+  /// Account headers matching [InnerTubeClient]: multi-login index, brand
+  /// account and `SAPISIDHASH` authorization. Empty when anonymous.
+  Map<String, String> _authHeaders() {
+    if (_cookies == null) return const {};
+    final sapisid = _cookieValue('SAPISID') ??
+        _cookieValue('__Secure-3PAPISID') ??
+        _cookieValue('__Secure-1PAPISID');
+    final headers = <String, String>{
+      'X-Goog-AuthUser': '${_authUser ?? 0}',
+      'X-Goog-PageId': ?_brandAccountId,
+      'X-Goog-Delegated-Session-Id': ?_brandAccountId,
+      'X-Origin': _origin,
+    };
+    if (sapisid != null && sapisid.isNotEmpty) {
+      final now = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+      final digest = crypto.sha1
+          .convert(utf8.encode('$now $sapisid $_origin'))
+          .toString();
+      headers['Authorization'] = 'SAPISIDHASH ${now}_$digest';
+    }
+    return headers;
+  }
+
+  String? _cookieValue(String name) {
+    final raw = _cookies;
+    if (raw == null) return null;
+    for (final part in raw.split(';')) {
+      final trimmed = part.trim();
+      final index = trimmed.indexOf('=');
+      if (index <= 0) continue;
+      if (trimmed.substring(0, index) == name) return trimmed.substring(index + 1);
+    }
+    return null;
+  }
+
   Map<String, String> _streamHeaders(String visitor) => {
         'User-Agent': _userAgent,
         'X-Goog-Visitor-Id': visitor,
         // Some restricted streams re-check the session on the CDN host too.
         'Cookie': ?_cookies,
+        if (_cookies != null) ..._authHeaders(),
       };
 
   Future<String> _ensureVisitorData() async {

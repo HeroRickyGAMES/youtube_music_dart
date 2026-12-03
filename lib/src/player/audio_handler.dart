@@ -73,6 +73,21 @@ class MusicAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler 
   /// cached stream URLs issued for the previous session.
   void setCookies(String? cookies) => _resolver.setCookies(cookies);
 
+  /// Applies the full signed-in session for stream resolution (cookies,
+  /// `visitorData`, brand account, multi-login index).
+  void setSession({
+    String? cookies,
+    String? visitorData,
+    String? brandAccountId,
+    int? authUser,
+  }) =>
+      _resolver.setSession(
+        cookies: cookies,
+        visitorData: visitorData,
+        brandAccountId: brandAccountId,
+        authUser: authUser,
+      );
+
   int get currentIndex => _index;
   Stream<dynamic> get events => customEvent.stream;
 
@@ -582,12 +597,20 @@ class MusicAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler 
 /// Flutter frame) so the UI does not have to wait for the audio service.
 Future<MusicAudioHandler> initAudioService({
   String? cookies,
+  String? visitorData,
+  String? brandAccountId,
+  int? authUser,
   MusicAudioHandler? handler,
 }) async {
   final audioHandler = handler ?? MusicAudioHandler(cookies: cookies);
-  // Apply cookies even when an existing handler is passed: it was typically
+  // Apply session even when an existing handler is passed: it was typically
   // constructed before the saved session was loaded from disk.
-  audioHandler.setCookies(cookies);
+  audioHandler.setSession(
+    cookies: cookies,
+    visitorData: visitorData,
+    brandAccountId: brandAccountId,
+    authUser: authUser,
+  );
   final initialized = await AudioService.init(
     builder: () => audioHandler,
     config: const AudioServiceConfig(
