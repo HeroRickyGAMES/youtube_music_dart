@@ -33,8 +33,9 @@ class ResolvedStream {
 /// m3u8 manifest is returned instead: mpv plays it natively and Android bundles
 /// `media3-exoplayer-hls`.
 class StreamResolver {
-  StreamResolver({this.cookies, http.Client? httpClient})
-      : _http = httpClient ?? http.Client();
+  StreamResolver({String? cookies, http.Client? httpClient})
+      : _cookies = _normalizeCookies(cookies),
+        _http = httpClient ?? http.Client();
 
   static const _userAgent =
       'Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) '
@@ -47,8 +48,14 @@ class StreamResolver {
       'https://www.youtube.com/youtubei/v1/visitor_id?prettyPrint=false';
 
   /// Raw `Cookie:` header of the signed-in Google account, when available.
-  final String? cookies;
+  ///
+  /// Used to satisfy age-restricted / login-required tracks. Mutable: the app
+  /// can apply the restored session after the resolver is already created.
+  String? get cookies => _cookies;
+  String? _cookies;
   final http.Client _http;
+  // Anonymous on purpose: it is the last-resort fallback when a signed-in
+  // request fails, so a stale session can never make a public track fail.
   final yte.YoutubeExplode _fallback = yte.YoutubeExplode();
   final Map<String, _CachedStream> _cache = {};
 
@@ -56,32 +63,65 @@ class StreamResolver {
   DateTime? _visitorExpiresAt;
   bool _closed = false;
 
+  /// Applies (or clears) the signed-in session cookies.
+  ///
+  /// Cached stream URLs are dropped: some are only issued to the account that
+  /// requested them, and previously cached anonymous URLs must not shadow the
+  /// authenticated ones (and vice-versa).
+  void setCookies(String? value) {
+    final normalized = _normalizeCookies(value);
+    if (normalized == _cookies) return;
+    _cookies = normalized;
+    _cache.clear();
+    _visitorData = null;
+    _visitorExpiresAt = null;
+  }
+
+  static String? _normalizeCookies(String? value) {
+    final trimmed = value?.trim();
+    return (trimmed == null || trimmed.isEmpty) ? null : trimmed;
+  }
+
   Future<ResolvedStream> resolve(
     String videoId, {
     AudioQuality quality = AudioQuality.high,
+    bool forceRefresh = false,
   }) async {
     if (_closed) throw StateError('StreamResolver foi fechado.');
     final key = '$videoId:${quality.name}';
+    if (forceRefresh) invalidate(videoId);
     final cached = _cache[key];
-    if (cached != null && cached.expiresAt.isAfter(DateTime.now())) {
+    if (!forceRefresh &&
+        cached != null &&
+        cached.expiresAt.isAfter(DateTime.now())) {
       return cached.stream;
     }
 
     Object? firstError;
-    for (var attempt = 0; attempt < 2; attempt++) {
-      try {
-        final stream = await _resolveWithVisionOs(videoId, quality);
-        _cache[key] = _CachedStream(
-          stream,
-          DateTime.now().add(const Duration(minutes: 50)),
-        );
-        _trimCache();
-        return stream;
-      } catch (error) {
-        firstError = error;
-        // A stale visitor token is the most common cause of a refusal.
-        _visitorData = null;
-        await Future<void>.delayed(Duration(milliseconds: 400 * (attempt + 1)));
+    final hasCookies = _cookies != null;
+    // Try authenticated first (age-restricted / "made for kids" tracks need
+    // it), then anonymous: a stale saved session must not break public songs.
+    final attempts = <bool>[if (hasCookies) true, false];
+    for (final withCookies in attempts) {
+      for (var retry = 0; retry < 2; retry++) {
+        try {
+          final stream = await _resolveWithVisionOs(
+            videoId,
+            quality,
+            withCookies: withCookies,
+          );
+          _cache[key] = _CachedStream(
+            stream,
+            DateTime.now().add(const Duration(minutes: 50)),
+          );
+          _trimCache();
+          return stream;
+        } catch (error) {
+          firstError = error;
+          // A stale visitor token is the most common cause of a refusal.
+          _visitorData = null;
+          await Future<void>.delayed(Duration(milliseconds: 400 * (retry + 1)));
+        }
       }
     }
 
@@ -104,10 +144,17 @@ class StreamResolver {
     );
   }
 
+  /// Drops any cached stream URL for [videoId] (all qualities), so the next
+  /// [resolve] asks YouTube for a fresh URL. Used before a playback retry.
+  void invalidate(String videoId) {
+    _cache.removeWhere((key, _) => key == videoId || key.startsWith('$videoId:'));
+  }
+
   Future<ResolvedStream> _resolveWithVisionOs(
     String videoId,
-    AudioQuality quality,
-  ) async {
+    AudioQuality quality, {
+    bool withCookies = true,
+  }) async {
     final visitor = await _ensureVisitorData();
     final payload = <String, dynamic>{
       'context': {
@@ -141,7 +188,7 @@ class StreamResolver {
             'X-YouTube-Client-Name': '101',
             'X-YouTube-Client-Version': _clientVersion,
             'X-Goog-Visitor-Id': visitor,
-            if (cookies case final value? when value.isNotEmpty) 'Cookie': value,
+            if (withCookies && _cookies != null) 'Cookie': _cookies!,
           },
           body: jsonEncode(payload),
         )
@@ -165,11 +212,7 @@ class StreamResolver {
       final reason = status is Map<String, dynamic>
           ? (status['reason'] as String? ?? '')
           : '';
-      throw _ResolutionException(
-        reason.isEmpty
-            ? 'Esta faixa não está disponível para reprodução.'
-            : reason,
-      );
+      throw _ResolutionException(_unavailableMessage(playability, reason));
     }
 
     final allFormats = streaming['adaptiveFormats'];
@@ -205,8 +248,36 @@ class StreamResolver {
     throw _ResolutionException(
       playability == 'OK'
           ? 'Esta faixa não tem uma versão somente-áudio disponível.'
-          : 'Esta faixa não está disponível para reprodução.',
+          : _unavailableMessage(playability, null),
     );
+  }
+
+  /// Maps YouTube `playabilityStatus` to a clear message. Age-gated and
+  /// login-required tracks are the common "works for everyone except this
+  /// song" case; surfacing *why* avoids a silent pause.
+  String _unavailableMessage(String? playability, String? reason) {
+    final status = (playability ?? '').toUpperCase();
+    final cleaned = (reason ?? '').trim();
+    // YouTube's own wording, when present, is the most accurate.
+    const authStatuses = {
+      'LOGIN_REQUIRED',
+      'AGE_CHECK_REQUIRED',
+      'AGE_VERIFICATION_REQUIRED',
+      'CONTENT_CHECK_REQUIRED',
+      'AGE_RESTRICTED',
+    };
+    if (authStatuses.contains(status)) {
+      if (cookies == null) {
+        return 'Esta faixa tem restrição de idade ou exige login. '
+            'Entre com sua conta do Google em "Conta".';
+      }
+      return cleaned.isEmpty
+          ? 'Esta faixa tem restrição de idade ou exige uma conta '
+              'com verificação de idade.'
+          : cleaned;
+    }
+    if (cleaned.isNotEmpty) return cleaned;
+    return 'Esta faixa não está disponível para reprodução.';
   }
 
   /// Last resort for videos the VISIONOS client cannot serve (for example
@@ -276,6 +347,8 @@ class StreamResolver {
   Map<String, String> _streamHeaders(String visitor) => {
         'User-Agent': _userAgent,
         'X-Goog-Visitor-Id': visitor,
+        // Some restricted streams re-check the session on the CDN host too.
+        'Cookie': ?_cookies,
       };
 
   Future<String> _ensureVisitorData() async {

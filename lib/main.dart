@@ -20,7 +20,9 @@ Future<void> main() async {
   final settings = SettingsStore();
   final session = SessionStore();
   final api = YouTubeMusicApi();
-  final handler = MusicAudioHandler(cookies: session.cookies);
+  // Cookies are applied after `session.load()` in `_prepare` (and on
+  // login/logout); `session.cookies` is still null at construction time.
+  final handler = MusicAudioHandler();
   final player = PlayerController(
     handler: handler,
     api: api,
@@ -74,6 +76,10 @@ Future<void> _prepare(
   } catch (error) {
     debugPrint('Falha ao restaurar a sessão: $error');
   }
+
+  // Hand the restored session to the stream resolver too: age-restricted /
+  // login-required tracks need an authenticated `Cookie`, not just the API.
+  handler.setCookies(session.cookies);
 
   // Síncrono: cookies, conta de marca, idioma e região já ficam no cliente
   // antes de qualquer requisição do feed.

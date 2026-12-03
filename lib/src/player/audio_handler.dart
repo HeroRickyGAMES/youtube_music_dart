@@ -19,12 +19,14 @@ class MusicAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler 
     StreamResolver? resolver,
     SponsorBlockClient? sponsorBlock,
     String? cookies,
+    TomatoPlayer? player,
   })  : _resolver = resolver ?? StreamResolver(cookies: cookies),
-        _sponsorBlock = sponsorBlock ?? SponsorBlockClient();
+        _sponsorBlock = sponsorBlock ?? SponsorBlockClient(),
+        _player = player ?? TomatoPlayer();
 
-  final StreamResolver _resolver;
+  StreamResolver _resolver;
   final SponsorBlockClient _sponsorBlock;
-  final TomatoPlayer _player = TomatoPlayer();
+  final TomatoPlayer _player;
 
   /// Called when the queue is exhausted, to append more tracks (YouTube Music
   /// radio). Returning with a longer queue makes playback continue.
@@ -54,6 +56,22 @@ class MusicAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler 
 
   bool _repeatAll = false;
   bool _repeatOne = false;
+
+  // Recover from transient playback errors (network hiccup, expired stream
+  // URL, flaky segment) instead of silently pausing. See [_recoverPlayback].
+  bool _recovering = false;
+  int _playbackRetries = 0;
+  static const int _maxPlaybackRetries = 2;
+
+  /// Replaces the underlying stream resolver (tests / session changes).
+  set resolver(StreamResolver value) => _resolver = value;
+
+  /// Applies (or clears) the signed-in session cookies used to fetch streams.
+  ///
+  /// Age-restricted / login-required tracks need an authenticated session;
+  /// without this the resolver always ran anonymously. Re-applying also drops
+  /// cached stream URLs issued for the previous session.
+  void setCookies(String? cookies) => _resolver.setCookies(cookies);
 
   int get currentIndex => _index;
   Stream<dynamic> get events => customEvent.stream;
@@ -114,10 +132,11 @@ class MusicAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler 
     await _loadIndex(index, autoPlay: false);
   }
 
-  Future<void> addQueueItems(List<MediaItem> items) async {
-    if (items.isEmpty) return;
+  @override
+  Future<void> addQueueItems(List<MediaItem> mediaItems) async {
+    if (mediaItems.isEmpty) return;
     final known = _items.map((item) => item.id).toSet();
-    final fresh = items.where((item) => !known.contains(item.id)).toList();
+    final fresh = mediaItems.where((item) => !known.contains(item.id)).toList();
     if (fresh.isEmpty) return;
     _items = [..._items, ...fresh];
     queue.add(_items);
@@ -126,13 +145,18 @@ class MusicAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler 
   Future<void> playIndex(int index, {bool autoPlay = true}) =>
       _loadIndex(index, autoPlay: autoPlay);
 
-  Future<void> _loadIndex(int index, {bool autoPlay = true}) async {
-    if (index < 0 || index >= _items.length) return;
+  /// Loads track [index]. Returns whether the track could be prepared and
+  /// started; on failure an `error` event is emitted and `false` returned so
+  /// callers (e.g. queue auto-advance) can skip ahead instead of just pausing.
+  Future<bool> _loadIndex(int index, {bool autoPlay = true}) async {
+    if (index < 0 || index >= _items.length) return false;
     _index = index;
     _loading = true;
     _error = null;
     _ended = false;
     _advancing = false;
+    _recovering = false;
+    _playbackRetries = 0;
     _duration = _items[index].duration ?? Duration.zero;
     _position = Duration.zero;
     _buffered = Duration.zero;
@@ -156,6 +180,12 @@ class MusicAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler 
         await _player.play();
       }
       _loadSkipSegments(item.id);
+      // A native `error` can arrive while `_loading` is still true; the
+      // `_onPlayerState` handler skips recovery then, so re-check now.
+      if (_player.state.state == TomatoPlaybackState.error && !_recovering) {
+        unawaited(_recoverPlayback(_player.state));
+      }
+      return true;
     } catch (error) {
       _loading = false;
       _error = 'Não foi possível tocar "${item.title}".';
@@ -165,6 +195,7 @@ class MusicAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler 
         'message': _error,
         'videoId': item.id,
       });
+      return false;
     }
   }
 
@@ -194,6 +225,11 @@ class MusicAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler 
           ? 'Erro de reprodução.'
           : 'Erro de reprodução (${state.errorCode ?? state.error}).';
       _advancing = false;
+      // A transient network/decoder hiccup shouldn't silently pause the song:
+      // re-resolve a fresh URL and resume. Only surface the error after
+      // [_maxPlaybackRetries] recoveries have failed. Errors during a load are
+      // handled when `_loadIndex` finishes (`_loading` guard below).
+      if (!_loading) unawaited(_recoverPlayback(state));
     } else if (reachedEnd) {
       // A stale "ended" snapshot from the previous track can still arrive
       // while the next one is being resolved; ignore it during a load.
@@ -217,6 +253,74 @@ class MusicAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler 
 
     _broadcastState();
     _maybeSkip();
+  }
+
+  /// Recover from a native playback error without leaving the song paused.
+  ///
+  /// YouTube stream URLs expire and occasionally hiccup; a single 403 or
+  /// network stall shouldn't end playback. We drop any cached URL for the
+  /// current track, ask the resolver for a *fresh* one, reopen the engine and
+  /// resume from the current position, up to [_maxPlaybackRetries] times per
+  /// track. While [_recovering] is set, further `error` snapshots are ignored;
+  /// when retries are exhausted the error stays surfaced and an `error` event
+  /// is emitted for the UI.
+  Future<void> _recoverPlayback(TomatoPlayerState state) async {
+    if (_recovering || _loading || _ended) return;
+    final item = _currentItem;
+    if (item == null) return;
+    if (_playbackRetries >= _maxPlaybackRetries) {
+      _emitError(_error ?? 'Erro de reprodução.', item.id);
+      return;
+    }
+
+    _recovering = true;
+    _playbackRetries++;
+    try {
+      // Capture where we were; a 403 mid-stream shouldn't restart the song.
+      var resumeAt = _position;
+      if (_duration > Duration.zero && resumeAt >= _duration - const Duration(seconds: 1)) {
+        resumeAt = Duration.zero;
+      }
+
+      // The cached URL is exactly what just failed; force a fresh resolution.
+      _resolver.invalidate(item.id);
+      final stream = await _resolver.resolve(
+        item.id,
+        quality: _quality,
+        forceRefresh: true,
+      );
+      // The user may have switched tracks while we were re-resolving.
+      if (_currentItem?.id != item.id) return;
+
+      await _player.open(
+        TomatoMedia(stream.url.toString(), httpHeaders: stream.headers),
+      );
+      _error = null;
+      _ended = false;
+      _advancing = false;
+      _loading = false;
+      if (resumeAt > Duration.zero) {
+        await _player.seek(resumeAt);
+      }
+      await _player.play();
+      _playing = true;
+      _position = resumeAt;
+      _broadcastState();
+      _loadSkipSegments(item.id);
+    } catch (_) {
+      // Keep the error surfaced; a following `error` snapshot or another
+      // `_recoverPlayback` call can retry while retries remain.
+      if (_currentItem?.id == item.id && _playbackRetries >= _maxPlaybackRetries) {
+        _emitError(_error ?? 'Erro de reprodução.', item.id);
+      }
+    } finally {
+      _recovering = false;
+    }
+  }
+
+  void _emitError(String message, String? videoId) {
+    _broadcastState();
+    customEvent.add({'type': 'error', 'message': message, 'videoId': videoId});
   }
 
   void _maybeSkip() {
@@ -268,6 +372,23 @@ class MusicAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler 
     _segments = segments;
   }
 
+  /// Auto-advance past tracks that can't be prepared (e.g. age-restricted /
+  /// unavailable songs) so one bad song doesn't leave the queue paused.
+  Future<void> _advancePastUnplayable(int start) async {
+    for (var i = start; i < _items.length; i++) {
+      if (await _loadIndex(i)) return;
+    }
+    // Nothing playable left; report a normal end-of-queue.
+    _advancing = false;
+    _playing = false;
+    playbackState.add(playbackState.value.copyWith(
+      processingState: AudioProcessingState.completed,
+      playing: false,
+      updatePosition: _duration,
+    ));
+    customEvent.add({'type': 'queueEnded'});
+  }
+
   Future<void> _onCompleted() async {
     if (_repeatOne) {
       _ended = false;
@@ -277,7 +398,7 @@ class MusicAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler 
       return;
     }
     if (_index + 1 < _items.length) {
-      await _loadIndex(_index + 1);
+      await _advancePastUnplayable(_index + 1);
       return;
     }
     if (_repeatAll && _items.isNotEmpty) {
@@ -297,7 +418,7 @@ class MusicAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler 
       }
     }
     if (_items.length > before) {
-      await _loadIndex(_index + 1);
+      await _advancePastUnplayable(_index + 1);
       return;
     }
 
@@ -464,6 +585,9 @@ Future<MusicAudioHandler> initAudioService({
   MusicAudioHandler? handler,
 }) async {
   final audioHandler = handler ?? MusicAudioHandler(cookies: cookies);
+  // Apply cookies even when an existing handler is passed: it was typically
+  // constructed before the saved session was loaded from disk.
+  audioHandler.setCookies(cookies);
   final initialized = await AudioService.init(
     builder: () => audioHandler,
     config: const AudioServiceConfig(

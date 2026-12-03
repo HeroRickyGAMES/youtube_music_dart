@@ -8,6 +8,7 @@ import 'package:provider/provider.dart';
 import '../api/youtube_music_api.dart';
 import '../auth/login_service.dart';
 import '../auth/session_store.dart';
+import '../player/player_controller.dart';
 import 'theme.dart';
 
 class LoginPage extends StatefulWidget {
@@ -131,6 +132,11 @@ class _LoginPageState extends State<LoginPage> {
       brandAccountId: api.brandAccountId,
       authUser: api.authUser,
     );
+    // Let the stream resolver use the signed-in session too (age-restricted
+    // tracks need it), not just the API client.
+    if (mounted) {
+      context.read<PlayerController>().handler.setCookies(header);
+    }
     if (!mounted) return;
     if (account == null) {
       setState(() {
@@ -286,6 +292,7 @@ class _LoginPageState extends State<LoginPage> {
     final session = context.read<SessionStore>();
     api.updateSession(cookies: '');
     await session.clear();
+    if (mounted) context.read<PlayerController>().handler.setCookies(null);
     if (!mounted) return;
     Navigator.of(context).pop();
   }

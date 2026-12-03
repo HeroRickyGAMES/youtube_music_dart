@@ -111,10 +111,19 @@ Por que esse caminho:
   `HTTP error 403 Forbidden`.
 - Se a faixa só tiver HLS, o manifesto `.m3u8` é devolvido. O mpv toca HLS
   nativamente e o Android já inclui `media3-exoplayer-hls`.
-- Quando há sessão Google salva, o cabeçalho `Cookie` também é enviado, o que
-  ajuda em conteúdo restrito por idade ou conta.
+- Quando há sessão Google salva, o cabeçalho `Cookie` também é enviado (na
+  API `player` e no CDN de áudio), o que ajuda em conteúdo restrito por idade
+  ou conta. Faixas com restrição de idade exigem conta logada (e, conforme o
+  país, conta com verificação de idade); sem sessão, uma faixa pública ainda é
+  tentada anonimamente. Sessão inválida não quebra músicas públicas: há nova
+  tentativa anônima.
 - Existe fallback para `youtube_explode_dart` (`androidSdkless`) em vídeos que o
   cliente VISIONOS não atende, por exemplo conteúdo "made for kids".
+- Erros transitórios de reprodução não pausam a música sozinhos: a URL do
+  stream é descartada, uma URL nova é resolvida e a reprodução retoma da mesma
+  posição (até 2 tentativas por faixa); só então o erro é exibido. Uma faixa
+  que não pode ser preparada não trava a fila: a reprodução automática avança
+  para a próxima faixa válida.
 
 MPRIS fica em `org.mpris.MediaPlayer2.app.ytmusic.player.audio.instance<pid>`.
 
