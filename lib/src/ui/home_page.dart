@@ -19,11 +19,30 @@ class HomePage extends StatefulWidget {
 
 class _HomePageState extends State<HomePage> {
   Future<List<HomeSection>>? _future;
+  late final SessionStore _session;
+  late bool _wasLoggedIn;
 
   @override
   void initState() {
     super.initState();
+    _session = context.read<SessionStore>();
+    _wasLoggedIn = _session.isLoggedIn;
+    _session.addListener(_onSessionChanged);
     _future = context.read<YouTubeMusicApi>().home();
+  }
+
+  @override
+  void dispose() {
+    _session.removeListener(_onSessionChanged);
+    super.dispose();
+  }
+
+  /// Login/logout changes which feed YouTube returns. Reload automatically
+  /// instead of leaving the previous (anonymous) feed on screen.
+  void _onSessionChanged() {
+    if (!mounted || _session.isLoggedIn == _wasLoggedIn) return;
+    _wasLoggedIn = _session.isLoggedIn;
+    _reload(refresh: true);
   }
 
   void _reload({bool refresh = false}) {

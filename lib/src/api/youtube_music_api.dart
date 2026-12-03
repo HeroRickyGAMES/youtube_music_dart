@@ -28,18 +28,44 @@ class YouTubeMusicApi {
   final InnerTubeClient client;
   final Map<String, List<HomeSection>> _homeCache = {};
 
+  /// Applies the saved session/locale to the client synchronously.
+  ///
+  /// The UI calls this before building the feed so the first request already
+  /// carries the restored cookies. Without it, YouTube answers with the
+  /// anonymous feed and the user has to hit reload after every app start.
+  void applySession({
+    String? cookies,
+    String? visitorData,
+    String? brandAccountId,
+    int? authUser,
+    String language = 'pt',
+    String region = 'BR',
+  }) {
+    client.language = language;
+    client.region = region;
+    client.cookies = cookies;
+    client.visitorData = visitorData;
+    client.brandAccountId = brandAccountId;
+    client.authUser = authUser;
+    _homeCache.clear();
+  }
+
   Future<void> initialize({
     String? cookies,
+    String? visitorData,
     String? brandAccountId,
     int? authUser,
     String language = 'pt',
     String region = 'BR',
   }) async {
-    client.language = language;
-    client.region = region;
-    client.cookies = cookies;
-    client.brandAccountId = brandAccountId;
-    client.authUser = authUser;
+    applySession(
+      cookies: cookies,
+      visitorData: visitorData,
+      brandAccountId: brandAccountId,
+      authUser: authUser,
+      language: language,
+      region: region,
+    );
     await client.bootstrap();
   }
 
