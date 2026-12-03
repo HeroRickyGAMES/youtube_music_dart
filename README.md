@@ -124,6 +124,12 @@ Por que esse caminho:
   posição (até 2 tentativas por faixa); só então o erro é exibido. Uma faixa
   que não pode ser preparada não trava a fila: a reprodução automática avança
   para a próxima faixa válida.
+- **Não pausa sozinho.** Só pausa por ação explícita do usuário/SO
+  (`pause`/`stop`, tecla de mídia, notificação), ou quando a faixa termina /
+  a fila acaba. Um `paused` do motor que **não** foi pedido (rede, focus,
+  glitch) não vira estado pausado: o app re-emite `play()`. No Android, a app
+  não pausa por `audio focus` nem por `audio becoming noisy`. Pausar na mão
+  continua funcionando normal.
 
 MPRIS fica em `org.mpris.MediaPlayer2.app.ytmusic.player.audio.instance<pid>`.
 

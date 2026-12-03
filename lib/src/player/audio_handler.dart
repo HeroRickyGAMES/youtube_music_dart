@@ -38,6 +38,10 @@ class MusicAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler 
   Duration _position = Duration.zero;
   Duration _buffered = Duration.zero;
   bool _playing = false;
+  // Whether the user (or OS, via pause/stop) explicitly asked to pause. A
+  // `paused` snapshot we did NOT request must never surface as a paused
+  // player: we re-assert playback. Core guarantee: no self-pausing.
+  bool _pauseRequested = false;
   bool _ended = false;
   bool _ready = false;
   bool _advancing = false;
@@ -178,6 +182,7 @@ class MusicAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler 
     _segments = [];
     _appliedSegments.clear();
     _introApplied = false;
+    _pauseRequested = !autoPlay;
 
     final item = _items[index];
     mediaItem.add(item);
@@ -226,7 +231,19 @@ class MusicAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler 
           )
         : _buffered;
 
-    _playing = state.state == TomatoPlaybackState.playing;
+    // Never surface a self-pause: only an explicit `_pauseRequested` pauses.
+    // Native `buffering` still counts as playing; `error` doesn't pause (the
+    // recovery re-asserts `_playing`); a `paused` we didn't ask for triggers
+    // `_player.play()` again below.
+    final native = state.state;
+    if (native == TomatoPlaybackState.playing) {
+      _playing = true;
+    } else if (native == TomatoPlaybackState.buffering) {
+      // Buffering counts as playing, but never overrides an explicit pause.
+      _playing = !_pauseRequested;
+    } else if (native == TomatoPlaybackState.paused && _pauseRequested) {
+      _playing = false;
+    }
 
     // mpv reports EOF as `completed` and may immediately publish `paused`
     // instead of `ended`; accept both so the queue advances.
@@ -261,6 +278,18 @@ class MusicAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler 
       queue.add(_items);
     }
 
+    // A `paused` we didn't request while we should be playing: re-assert.
+    // Never let the engine pause itself.
+    if (native == TomatoPlaybackState.paused &&
+        !_pauseRequested &&
+        !_ended &&
+        !_loading &&
+        !_recovering &&
+        _currentItem != null) {
+      _playing = true;
+      unawaited(_player.play());
+    }
+
     if (_ended && !_advancing && !_loading) {
       _advancing = true;
       unawaited(_onCompleted());
@@ -289,6 +318,7 @@ class MusicAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler 
     }
 
     _recovering = true;
+    _pauseRequested = false;
     _playbackRetries++;
     try {
       // Capture where we were; a 403 mid-stream shouldn't restart the song.
@@ -319,6 +349,7 @@ class MusicAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler 
       }
       await _player.play();
       _playing = true;
+      _pauseRequested = false;
       _position = resumeAt;
       _broadcastState();
       _loadSkipSegments(item.id);
@@ -396,6 +427,7 @@ class MusicAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler 
     // Nothing playable left; report a normal end-of-queue.
     _advancing = false;
     _playing = false;
+    _pauseRequested = true;
     playbackState.add(playbackState.value.copyWith(
       processingState: AudioProcessingState.completed,
       playing: false,
@@ -438,6 +470,7 @@ class MusicAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler 
     }
 
     _playing = false;
+    _pauseRequested = true;
     playbackState.add(playbackState.value.copyWith(
       processingState: AudioProcessingState.completed,
       playing: false,
@@ -481,6 +514,7 @@ class MusicAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler 
   @override
   Future<void> play() async {
     if (_items.isEmpty) return;
+    _pauseRequested = false;
     if (_index < 0) {
       await _loadIndex(0);
       return;
@@ -498,6 +532,9 @@ class MusicAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler 
 
   @override
   Future<void> pause() async {
+    // Only a user/OS-requested pause pauses. Set before awaiting so an
+    // unrequested `paused` snapshot can't sneak in.
+    _pauseRequested = true;
     await _player.pause();
     _playing = false;
     _broadcastState();
@@ -505,6 +542,7 @@ class MusicAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler 
 
   @override
   Future<void> stop() async {
+    _pauseRequested = true;
     await _player.pause();
     await _player.seek(Duration.zero);
     _playing = false;
@@ -586,6 +624,8 @@ class MusicAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler 
 
   @override
   Future<void> onTaskRemoved() async {
+    _pauseRequested = true;
+    _playing = false;
     await _player.pause();
     _resolver.dispose();
   }

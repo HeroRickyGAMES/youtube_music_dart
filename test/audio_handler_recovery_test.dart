@@ -201,6 +201,30 @@ void main() {
     expect(handler.playbackState.value.playing, isTrue);
   });
 
+  test('user pause still pauses (explicit), unrequested paused does not', () async {
+    await handler.playIndex(0);
+    await pushNativeState(stateMap('playing', positionMs: 5000));
+    expect(handler.playbackState.value.playing, isTrue);
+
+    // ---- unrequested `paused` from the engine -> NOT paused; re-assert play
+    final playsBefore = calls.where((c) => c.method == 'play').length;
+    await pushNativeState(stateMap('paused', positionMs: 5000));
+    expect(handler.playbackState.value.playing, isTrue);
+    expect(calls.where((c) => c.method == 'play').length, greaterThan(playsBefore));
+
+    // ---- user pause -> paused (explicit), no auto-resume
+    await handler.pause();
+    expect(handler.playbackState.value.playing, isFalse);
+    final playsAfterPause = calls.where((c) => c.method == 'play').length;
+    await pushNativeState(stateMap('paused', positionMs: 5000));
+    expect(handler.playbackState.value.playing, isFalse);
+    expect(calls.where((c) => c.method == 'play').length, playsAfterPause);
+
+    // ---- user resumes
+    await handler.play();
+    expect(handler.playbackState.value.playing, isTrue);
+  });
+
   test('setCookies forwards to resolver', () {
     handler.setCookies('SID=abc; SAPISID=def');
     expect(resolver.cookiesSet, 'SID=abc; SAPISID=def');

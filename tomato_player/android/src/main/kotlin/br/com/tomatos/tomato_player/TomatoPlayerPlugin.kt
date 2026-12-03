@@ -119,7 +119,9 @@ class TomatoPlayerPlugin : FlutterPlugin, MethodCallHandler {
                             .setDefaultRequestProperties(mapOf("User-Agent" to streamName))
                     )
                 )
-                .setHandleAudioBecomingNoisy(true)
+                // No self-pausing: do not pause on audio-becoming-noisy or audio
+                // focus loss; the app decides. ("musica pausa sozinha").
+                .setHandleAudioBecomingNoisy(false)
                 .setWakeMode(C.WAKE_MODE_NETWORK)
                 .build()
             exoPlayer.addListener(listener)
@@ -129,7 +131,7 @@ class TomatoPlayerPlugin : FlutterPlugin, MethodCallHandler {
                     .setContentType(C.CONTENT_TYPE_MUSIC)
                     .setUsage(C.USAGE_MEDIA)
                     .build(),
-                /* handleAudioFocus = */ true,
+                /* handleAudioFocus = */ false,
             )
 
             producer = prod
